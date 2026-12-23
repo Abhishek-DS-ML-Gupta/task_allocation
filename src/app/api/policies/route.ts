@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { emitStateUpdate } from "@/lib/eventBus";
 import { prisma } from "@/lib/prisma";
 import { serializeAuditLog, serializePolicy } from "@/lib/serializers";
 
@@ -41,6 +42,8 @@ export async function PATCH(req: NextRequest) {
         },
       }),
     ]);
+
+    emitStateUpdate("policy_updated");
 
     return NextResponse.json({
       policy: serializePolicy(updated),

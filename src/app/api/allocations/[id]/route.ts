@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { emitStateUpdate } from "@/lib/eventBus";
 import { prisma } from "@/lib/prisma";
 import {
   serializeAllocation,
@@ -173,6 +174,8 @@ export async function PATCH(
     const roster = await prisma.teamMember.findMany({
       orderBy: { createdAt: "asc" },
     });
+
+    emitStateUpdate(action);
 
     return NextResponse.json({
       allocation: serializeAllocation(result.updated),

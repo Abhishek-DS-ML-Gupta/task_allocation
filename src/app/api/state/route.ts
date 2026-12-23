@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ensureDatabaseSeeded, resetDatabaseToDemo } from "@/lib/dbSeed";
+import { emitStateUpdate } from "@/lib/eventBus";
 import { prisma } from "@/lib/prisma";
 import {
   serializeAllocation,
@@ -44,6 +45,8 @@ export async function POST(req: NextRequest) {
         prisma.guardrailPolicy.findMany({ orderBy: { createdAt: "asc" } }),
         prisma.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: 50 }),
       ]);
+
+      emitStateUpdate("reset");
 
       return NextResponse.json({
         roster: members.map(serializeMember),

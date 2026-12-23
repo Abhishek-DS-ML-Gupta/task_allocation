@@ -1,4 +1,8 @@
 import {
+  doesMemberSkillMatch,
+  inferCanonicalSkills,
+} from "@/lib/skillTaxonomy";
+import {
   AllocateResponse,
   ApiAllocationSubtask,
   AssigneeType,
@@ -7,6 +11,12 @@ import {
   RiskLevel,
   TeamMember,
 } from "@/types/allocation";
+
+export interface CalibrationStats {
+  totalReviewed: number;
+  editRate: number;
+  rejectionRate: number;
+}
 
 const GUARDRAIL_PATTERNS = {
   legal:
@@ -122,17 +132,13 @@ export function scoreTeamMember(
   member: TeamMember,
   requiredSkills: string[],
   contextText: string
-): { score: number; matchedSkills: string[] } {
+): { score: number; matchedSkills: string[]; atCapacity: boolean } {
   const normalizedRequired = requiredSkills.map((s) => s.toLowerCase().trim());
   const normalizedContext = contextText.toLowerCase();
 
-  const matchedSkills = member.skills.filter((skill) => {
-    const s = skill.toLowerCase().trim();
-    return (
-      normalizedRequired.some((req) => req.includes(s) || s.includes(req)) ||
-      normalizedContext.includes(s)
-    );
-  });
+  const matchedSkills = member.skills.filter((skill) =>
+    doesMemberSkillMatch(skill, normalizedRequired, normalizedContext)
+  );
 
   const matchedSkillsCount = matchedSkills.length;
   const remainingCapacity = member.maxCapacity - member.activeTasks;
@@ -142,30 +148,62 @@ export function scoreTeamMember(
   const score =
     matchedSkillsCount * 10 - member.activeTasks * 3 + availabilityBonus;
 
-  return { score, matchedSkills };
+  return {
+    score,
+    matchedSkills,
+    atCapacity: member.activeTasks >= member.maxCapacity,
+  };
 }
 
 export function selectBestHuman(
   roster: TeamMember[],
   requiredSkills: string[],
   contextText: string
-): { member: TeamMember; score: number; matchedSkills: string[] } | null {
+): {
+  member: TeamMember;
+  score: number;
+  matchedSkills: string[];
+  overflowEscalated: boolean;
+  saturatedMemberName?: string;
+} | null {
   if (roster.length === 0) return null;
 
-  let best: {
-    member: TeamMember;
-    score: number;
-    matchedSkills: string[];
-  } | null = null;
+  const scored = roster
+    .map((member) => ({
+      member,
+      ...scoreTeamMember(member, requiredSkills, contextText),
+    }))
+    .sort((a, b) => b.score - a.score);
 
-  for (const member of roster) {
-    const result = scoreTeamMember(member, requiredSkills, contextText);
-    if (!best || result.score > best.score) {
-      best = { member, ...result };
-    }
+  const top = scored[0];
+  if (!top.atCapacity) {
+    return {
+      member: top.member,
+      score: top.score,
+      matchedSkills: top.matchedSkills,
+      overflowEscalated: false,
+    };
   }
 
-  return best;
+  // Overflow Escalation: top-scoring specialist is at maxCapacity; prefer next available specialist
+  const nextAvailable = scored.find((s) => !s.atCapacity);
+  if (nextAvailable) {
+    return {
+      member: nextAvailable.member,
+      score: nextAvailable.score,
+      matchedSkills: nextAvailable.matchedSkills,
+      overflowEscalated: true,
+      saturatedMemberName: top.member.name,
+    };
+  }
+
+  return {
+    member: top.member,
+    score: top.score,
+    matchedSkills: top.matchedSkills,
+    overflowEscalated: true,
+    saturatedMemberName: top.member.name,
+  };
 }
 
 /**
@@ -205,26 +243,30 @@ function extractRequiredSkills(text: string, roster: TeamMember[]): string[] {
     }
   }
 
-  const matched: string[] = [];
+  const matched = new Set<string>(inferCanonicalSkills(text));
   for (const kw of knownKeywords) {
     if (lower.includes(kw)) {
-      matched.push(kw);
+      matched.add(kw);
     }
   }
 
-  if (matched.length === 0) {
+  if (matched.size === 0) {
     if (/\b(summarize|summary|survey|categorize|classify|draft|write|notes)\b/i.test(lower)) {
-      matched.push("summarization", "copy");
+      matched.add("summarization");
+      matched.add("copy");
     } else if (/\b(error|502|500|latency|crash|deploy|webhook)\b/i.test(lower)) {
-      matched.push("api", "server", "bug");
+      matched.add("api");
+      matched.add("server");
+      matched.add("bug");
     } else if (/\b(charge|payment|invoice|threat)\b/i.test(lower)) {
-      matched.push("billing", "escalation");
+      matched.add("billing");
+      matched.add("escalation");
     } else {
-      matched.push("strategy");
+      matched.add("strategy");
     }
   }
 
-  return matched.slice(0, 4);
+  return Array.from(matched).slice(0, 4);
 }
 
 /**
@@ -235,7 +277,8 @@ export function enforceGuardrailsAndScoring(
   raw: Omit<AllocateResponse, "providerUsed">,
   originalDescription: string,
   roster: TeamMember[],
-  policies?: GuardrailPolicyItem[]
+  policies?: GuardrailPolicyItem[],
+  calibration?: CalibrationStats
 ): Omit<AllocateResponse, "providerUsed"> {
   const workingRoster = roster.map((m) => ({ ...m }));
 
@@ -250,8 +293,24 @@ export function enforceGuardrailsAndScoring(
 
       let assigneeType: AssigneeType = item.assigneeType;
       let riskLevel: RiskLevel = item.riskLevel;
+      let confidenceScore = item.confidenceScore;
       let reasoning = item.reasoning;
       let aiExecutionOutput = item.aiExecutionOutput;
+
+      // Self-learning confidence calibration from historical review outcomes
+      if (calibration && calibration.totalReviewed >= 3) {
+        const penalty = Math.round(
+          calibration.rejectionRate * 25 + calibration.editRate * 12
+        );
+        if (penalty > 0) {
+          confidenceScore = Math.max(55, confidenceScore - penalty);
+        }
+        if (assigneeType === "AI_AGENT" && confidenceScore < 80) {
+          assigneeType = "HYBRID_REVIEW";
+          riskLevel = riskLevel === "LOW" ? "MEDIUM" : riskLevel;
+          reasoning = `Calibrated confidence (${confidenceScore}%) below auto-resolve threshold due to recent human edits/rejections; routed to Hybrid Review.`;
+        }
+      }
 
       // Hard safety guardrail: never route guarded tasks to AI_AGENT
       if (activeGuardrails.length > 0 && assigneeType === "AI_AGENT") {
@@ -275,14 +334,16 @@ export function enforceGuardrailsAndScoring(
           ...item,
           assigneeType: "AI_AGENT",
           assignedHumanId: null,
+          confidenceScore,
           riskLevel: riskLevel || "LOW",
+          reasoning,
           aiExecutionOutput:
             aiExecutionOutput ||
             `Autonomous AI Output for "${item.subtaskTitle}":\n• Analyzed input parameters and synthesized structured deliverables.\n• Verified formatting, clarity, and completeness with zero policy flags.`,
         };
       }
 
-      // Score and assign the best human using the strict formula
+      // Score and assign the best human using the strict formula (+ overflow escalation)
       const skills =
         item.requiredSkills && item.requiredSkills.length > 0
           ? item.requiredSkills
@@ -295,8 +356,9 @@ export function enforceGuardrailsAndScoring(
         assignedHumanId = selected.member.id;
         selected.member.activeTasks += 1;
 
-        // If LLM didn't explain why this human was chosen or we reassigned due to scoring, ensure clear reasoning
-        if (!reasoning || !reasoning.includes(selected.member.name)) {
+        if (selected.overflowEscalated) {
+          reasoning = `Overflow Escalation (${selected.saturatedMemberName} at capacity): routed to ${selected.member.name} (score ${selected.score}).`;
+        } else if (!reasoning || !reasoning.includes(selected.member.name)) {
           const skillNote =
             selected.matchedSkills.length > 0
               ? `matched skills (${selected.matchedSkills.join(", ")})`
@@ -317,6 +379,7 @@ export function enforceGuardrailsAndScoring(
         ...item,
         assigneeType,
         assignedHumanId,
+        confidenceScore,
         riskLevel,
         requiredSkills: skills,
         reasoning,
@@ -339,7 +402,8 @@ export function runHeuristicAllocation(
   description: string,
   priority: Priority,
   roster: TeamMember[],
-  policies?: GuardrailPolicyItem[]
+  policies?: GuardrailPolicyItem[],
+  calibration?: CalibrationStats
 ): AllocateResponse {
   const trimmed = description.trim();
 
@@ -368,7 +432,7 @@ export function runHeuristicAllocation(
     const isApprovalOnly =
       /\b(approve|sign off|sign-off|authorize|final pricing)\b/i.test(subLower);
     const isEscalationOrInfra =
-      /\b(threat|legal action|lawsuit|angry|escalat|duplicate|refund|502|error|bug|investigate|breach|outage|server|database|on-site|onsite)\b/i.test(
+      /\b(threat|legal action|lawsuit|angry|escalat|duplicate|refund|502|500|504|error|bug|investigate|breach|outage|server|database|postgres|deadlock|k8s|kubernetes|latency|timeout|crash|on-site|onsite)\b/i.test(
         subLower
       );
     const isPureAITask =
@@ -439,7 +503,8 @@ export function runHeuristicAllocation(
     { taskTitle, isSplit, allocations: rawAllocations },
     trimmed,
     roster,
-    policies
+    policies,
+    calibration
   );
 
   return {

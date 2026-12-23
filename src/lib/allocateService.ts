@@ -1,6 +1,9 @@
 import { ensureDatabaseSeeded } from "@/lib/dbSeed";
+import { emitStateUpdate } from "@/lib/eventBus";
+import { redactSensitiveData } from "@/lib/piiRedactor";
 import { prisma } from "@/lib/prisma";
 import {
+  CalibrationStats,
   enforceGuardrailsAndScoring,
   runHeuristicAllocation,
 } from "@/lib/routingEngine";
@@ -188,13 +191,39 @@ export async function allocateAndPersist({
 }) {
   await ensureDatabaseSeeded();
 
-  const [dbMembers, dbPolicies] = await Promise.all([
+  const [dbMembers, dbPolicies, recentReviewLogs] = await Promise.all([
     prisma.teamMember.findMany({ orderBy: { createdAt: "asc" } }),
     prisma.guardrailPolicy.findMany({ orderBy: { createdAt: "asc" } }),
+    prisma.auditLog.findMany({
+      where: {
+        action: { in: ["APPROVED", "EDITED_AND_APPROVED", "REJECTED_REASSIGNED"] },
+      },
+      orderBy: { createdAt: "desc" },
+      take: 30,
+    }),
   ]);
 
   const roster: TeamMember[] = dbMembers.map(serializeMember);
   const policies: GuardrailPolicyItem[] = dbPolicies.map(serializePolicy);
+
+  const totalReviewed = recentReviewLogs.length;
+  const calibration: CalibrationStats = {
+    totalReviewed,
+    editRate:
+      totalReviewed > 0
+        ? recentReviewLogs.filter((l) => l.action === "EDITED_AND_APPROVED").length /
+          totalReviewed
+        : 0,
+    rejectionRate:
+      totalReviewed > 0
+        ? recentReviewLogs.filter((l) => l.action === "REJECTED_REASSIGNED").length /
+          totalReviewed
+        : 0,
+  };
+
+  // Scrub PII and API secrets before sending task text to external LLMs
+  const pii = redactSensitiveData(description);
+  const llmSafeDescription = pii.redactedText;
 
   const groqKey =
     (headerProvider === "groq" || headerProvider === "auto") && headerApiKey
@@ -217,12 +246,13 @@ export async function allocateAndPersist({
           : Boolean(process.env.GROQ_API_KEY)))
     ) {
       try {
-        const raw = await callGroq(groqKey, description, priority, roster);
+        const raw = await callGroq(groqKey, llmSafeDescription, priority, roster);
         const validated = enforceGuardrailsAndScoring(
           raw,
           description,
           roster,
-          policies
+          policies,
+          calibration
         );
         finalResponse = { ...validated, providerUsed: "groq" };
       } catch (err) {
@@ -242,12 +272,13 @@ export async function allocateAndPersist({
             : Boolean(process.env.GEMINI_API_KEY))))
     ) {
       try {
-        const raw = await callGemini(geminiKey, description, priority, roster);
+        const raw = await callGemini(geminiKey, llmSafeDescription, priority, roster);
         const validated = enforceGuardrailsAndScoring(
           raw,
           description,
           roster,
-          policies
+          policies,
+          calibration
         );
         finalResponse = { ...validated, providerUsed: "gemini" };
       } catch (err) {
@@ -264,7 +295,8 @@ export async function allocateAndPersist({
       description,
       priority,
       roster,
-      policies
+      policies,
+      calibration
     );
   }
 
@@ -331,6 +363,17 @@ export async function allocateAndPersist({
       createdLogs.push(log);
     }
 
+    if (pii.redactedCount > 0) {
+      const piiLog = await tx.auditLog.create({
+        data: {
+          actor: "PII Scrubber",
+          action: "PII_REDACTED",
+          details: `Masked ${pii.redactedCount} sensitive item(s) [${pii.categories.join(", ")}] before LLM routing.`,
+        },
+      });
+      createdLogs.push(piiLog);
+    }
+
     const updatedRoster = await tx.teamMember.findMany({
       orderBy: { createdAt: "asc" },
     });
@@ -338,8 +381,11 @@ export async function allocateAndPersist({
     return { createdItems, createdLogs, updatedRoster };
   });
 
+  emitStateUpdate("allocate");
+
   return {
     ...finalResponse,
+    piiRedactedCount: pii.redactedCount,
     persistedAllocations: persisted.createdItems.map(serializeAllocation),
     roster: persisted.updatedRoster.map(serializeMember),
     auditLogs: persisted.createdLogs.map(serializeAuditLog),

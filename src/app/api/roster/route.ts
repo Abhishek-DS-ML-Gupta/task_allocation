@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { emitStateUpdate } from "@/lib/eventBus";
 import { prisma } from "@/lib/prisma";
 import { serializeAuditLog, serializeMember } from "@/lib/serializers";
 
@@ -52,6 +53,8 @@ export async function POST(req: NextRequest) {
         },
       }),
     ]);
+
+    emitStateUpdate("roster_added");
 
     return NextResponse.json({
       member: serializeMember(created),

@@ -101,9 +101,39 @@ export default function HomePage() {
   }, [refreshStateFromDb]);
 
   useEffect(() => {
+    const es = new EventSource("/api/events");
+    es.onmessage = (event) => {
+      try {
+        const parsed = JSON.parse(event.data);
+        if (parsed?.type === "STATE_UPDATED") {
+          refreshStateFromDb();
+        }
+      } catch {
+        // Ignore keepalive or malformed frames
+      }
+    };
+    return () => es.close();
+  }, [refreshStateFromDb]);
+
+  useEffect(() => {
     if (!hydrated) return;
     localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(apiSettings));
   }, [apiSettings, hydrated]);
+
+  useEffect(() => {
+    const es = new EventSource("/api/events");
+    es.onmessage = (event) => {
+      try {
+        const parsed = JSON.parse(event.data);
+        if (parsed?.type === "STATE_UPDATED") {
+          refreshStateFromDb();
+        }
+      } catch {
+        // Ignore keepalive or malformed frames
+      }
+    };
+    return () => es.close();
+  }, [refreshStateFromDb]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -147,10 +177,16 @@ export default function HomePage() {
         setAuditLogs((prev) => [...data.auditLogs, ...prev]);
       }
       const count = data.persistedAllocations?.length ?? 1;
+      const piiNote =
+        data.piiRedactedCount > 0
+          ? `PII masked (${data.piiRedactedCount}) · `
+          : "";
       showToast(
-        count > 1
-          ? `Decomposed into ${count} parallel sub-tasks`
-          : `Allocated to ${data.allocations?.[0]?.assigneeType.replace("_", " ")}`
+        `${piiNote}${
+          count > 1
+            ? `Decomposed into ${count} parallel sub-tasks`
+            : `Allocated to ${data.allocations?.[0]?.assigneeType.replace("_", " ")}`
+        }`
       );
     } catch (err) {
       console.error(err);

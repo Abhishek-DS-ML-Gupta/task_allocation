@@ -203,6 +203,11 @@ function AllocationCard({
               Split
             </span>
           )}
+          {item.reasoning.startsWith("Overflow Escalation") && (
+            <span className="rounded-full bg-[#FFB700] px-2.5 py-0.5 text-[11px] font-semibold text-[#000000]">
+              Overflow
+            </span>
+          )}
         </div>
 
         <span className="text-[12.5px] font-mono text-[#666666] dark:text-zinc-400">
