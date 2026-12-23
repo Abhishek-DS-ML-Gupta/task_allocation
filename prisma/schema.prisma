@@ -1,0 +1,63 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model TeamMember {
+  id          String       @id
+  name        String
+  role        String
+  skills      String       // JSON-encoded string[]
+  activeTasks Int          @default(0)
+  maxCapacity Int          @default(5)
+  avatarColor String       @default("from-amber-500 to-orange-600")
+  createdAt   DateTime     @default(now())
+  allocations Allocation[]
+}
+
+model Allocation {
+  id                String      @id
+  parentTaskId      String
+  parentTaskTitle   String
+  isSplit           Boolean     @default(false)
+  priority          String
+  subtaskTitle      String
+  assigneeType      String      // AI_AGENT | HUMAN | HYBRID_REVIEW
+  assignedHumanId   String?
+  assignedHuman     TeamMember? @relation(fields: [assignedHumanId], references: [id], onDelete: SetNull)
+  confidenceScore   Int
+  riskLevel         String      // LOW | MEDIUM | HIGH
+  requiredSkills    String      // JSON-encoded string[]
+  reasoning         String
+  aiExecutionOutput String?
+  editedOutput      String?
+  status            String      // AI_COMPLETED | PENDING_REVIEW | APPROVED | IN_PROGRESS | COMPLETED | REJECTED
+  source            String      @default("CONSOLE") // CONSOLE | WEBHOOK | BATCH | DEMO
+  providerUsed      String?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+}
+
+model GuardrailPolicy {
+  id           String   @id
+  name         String
+  category     String   // FINANCIAL | LEGAL | CONTRACT | SECURITY | PHYSICAL | CUSTOM
+  pattern      String   // comma-separated keywords or regex pattern
+  thresholdInr Int?
+  enabled      Boolean  @default(true)
+  action       String   @default("BLOCK_AI")
+  createdAt    DateTime @default(now())
+}
+
+model AuditLog {
+  id           String   @id @default(cuid())
+  allocationId String?
+  actor        String
+  action       String
+  details      String
+  createdAt    DateTime @default(now())
+}
